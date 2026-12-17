@@ -211,6 +211,25 @@ class TestDistributed(TrlTestCase):
             {**os.environ, "TRL_TEST_EP_OUTPUT_DIR": self.tmp_dir},
         )
 
+    def test_grpo_sampling_logp_difference(self):
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                "tests/test_grpo_trainer.py",
+                "-k",
+                "test_sampling_logp_difference_weights_tokens_across_ranks",
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {**os.environ, "TRL_TEST_SAMPLING_LOGP_DIFFERENCE": "1"},
+        )
+
     @pytest.mark.parametrize(
         "config",
         [

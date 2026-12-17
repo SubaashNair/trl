@@ -3598,10 +3598,12 @@ class GRPOTrainer(_BaseTrainer):
             # Tokens vLLM could not score carry NaN, so exclude them rather than let them turn the reported
             # divergence into NaN. Counting them as zero instead would understate the divergence.
             delta = delta[mask.bool() & ~torch.isnan(delta)]
-            mean_delta = torch.mean(delta) if delta.numel() > 0 else torch.tensor(0.0, device=device)
+            # Sum and count across ranks before dividing, so that every scored token has the same weight
+            local_count = torch.tensor(float(delta.numel()), device=device)
+            totals = self.accelerator.reduce(torch.stack([delta.sum(), local_count]), reduction="sum")
             max_delta = torch.max(delta) if delta.numel() > 0 else torch.tensor(0.0, device=device)
             self._metrics[mode]["sampling/sampling_logp_difference/mean"].append(
-                self.accelerator.gather(mean_delta).mean().item()
+                (totals[0] / totals[1].clamp(min=1.0)).item()
             )
             self._metrics[mode]["sampling/sampling_logp_difference/max"].append(
                 self.accelerator.gather(max_delta).max().item()

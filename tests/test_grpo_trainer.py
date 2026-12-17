@@ -2435,6 +2435,46 @@ class TestGRPOTrainer(TrlTestCase):
                 "threshold is high enough to keep every sequence"
             )
 
+    @pytest.mark.skipif("TRL_TEST_SAMPLING_LOGP_DIFFERENCE" not in os.environ, reason="launched by tests/distributed")
+    def test_sampling_logp_difference_weights_tokens_across_ranks(self):
+        # Rank 0 scores one token with a difference of 1 (vLLM could not score the other two), rank 1 scores three
+        # tokens with a difference of 0. Every scored token must have the same weight: 1 / 4, not the 1 / 2 a mean
+        # of per-rank means gives.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(output_dir=self.tmp_dir, report_to="none")
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        assert trainer.accelerator.num_processes == 2
+        # Enable the correction after construction so that no vLLM server is required.
+        trainer.use_vllm = True
+        trainer.vllm_importance_sampling_correction = True
+
+        device = trainer.accelerator.device
+        old_per_token_logps = torch.zeros(1, 3, device=device)
+        if trainer.accelerator.process_index == 0:
+            sampling_per_token_logps = torch.tensor([[-1.0, float("nan"), float("nan")]], device=device)
+        else:
+            sampling_per_token_logps = torch.zeros(1, 3, device=device)
+        inputs = {
+            "prompt_ids": torch.randint(1, 1000, (1, 3), device=device),
+            "prompt_mask": torch.ones(1, 3, dtype=torch.long, device=device),
+            "completion_ids": torch.randint(1, 1000, (1, 3), device=device),
+            "completion_mask": torch.ones(1, 3, dtype=torch.long, device=device),
+            "advantages": torch.tensor([1.0], device=device),
+            "old_per_token_logps": old_per_token_logps,
+            "sampling_per_token_logps": sampling_per_token_logps,
+            "num_items_in_batch": torch.tensor(6.0, device=device),  # completion tokens across both ranks
+        }
+
+        trainer.compute_loss(trainer.model, inputs)
+
+        # The model is still in eval mode, since training never started
+        assert trainer._metrics["eval"]["sampling/sampling_logp_difference/mean"] == [pytest.approx(0.25)]
+
     def test_train_with_off_policy_mask(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
 
