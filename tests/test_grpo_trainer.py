@@ -14,6 +14,7 @@
 
 import asyncio
 import json
+import math
 import os
 from collections import defaultdict
 from collections.abc import Callable
@@ -2195,6 +2196,54 @@ class TestGRPOTrainer(TrlTestCase):
         for n, param in previous_trainable_params.items():
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
+
+    @pytest.mark.parametrize("offset", [2**-14, -(2**-14)])
+    def test_kl_is_precise_for_small_log_ratios(self, offset):
+        # Regression test for #9031: computing the KL as exp(x) - x - 1 in float32 rounds small values to 0.
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")
+        training_args = GRPOConfig(
+            output_dir=self.tmp_dir,
+            beta=0.1,
+            bf16=False,  # in bf16, the recomputed logps can drift from the precomputed ones by more than the offset
+            report_to="none",
+        )
+        trainer = GRPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            reward_funcs=str_length_reward,
+            args=training_args,
+            train_dataset=dataset,
+        )
+        trainer.model.eval()
+
+        device = next(trainer.model.parameters()).device
+        prompt_ids = torch.randint(1, 1000, (2, 3), device=device)
+        prompt_mask = torch.ones_like(prompt_ids)
+        completion_ids = torch.randint(1, 1000, (2, 6), device=device)
+        completion_mask = torch.tensor([[1, 1, 1, 1, 0, 0], [1, 1, 1, 0, 0, 0]], device=device)
+        with torch.no_grad():
+            per_token_logps, _, _ = trainer._get_per_token_logps_and_entropies(
+                trainer.model,
+                torch.cat([prompt_ids, completion_ids], dim=1),
+                torch.cat([prompt_mask, completion_mask], dim=1),
+                completion_ids.size(1),
+            )
+        inputs = {
+            "prompt_ids": prompt_ids,
+            "prompt_mask": prompt_mask,
+            "completion_ids": completion_ids,
+            "completion_mask": completion_mask,
+            "advantages": torch.tensor([1.0, -1.0], device=device),
+            "num_items_in_batch": completion_mask.sum(),
+            "old_per_token_logps": per_token_logps,
+            "ref_per_token_logps": per_token_logps + offset,
+        }
+
+        trainer.compute_loss(trainer.model, inputs)
+
+        # The true KL of the log-ratio x = ±2**-14 is ~1.86e-9, computed here in float64. The offset is uniform, so the
+        # masked mean equals the per-token value
+        expected_kl = math.expm1(offset) - offset
+        assert trainer._metrics["eval"]["kl"][-1] == pytest.approx(expected_kl, rel=1e-2)
 
     def test_train_with_pad_to_multiple_of(self):
         dataset = load_dataset("trl-internal-testing/zen", "conversational_prompt_only", split="train")

@@ -109,9 +109,9 @@ class GMPOTrainer(GRPOTrainer):
         # objective). Disabled by default (beta == 0)
         if self.beta != 0.0:
             ref_per_token_logps = inputs["ref_per_token_logps"]
-            per_token_kl = (
-                torch.exp(ref_per_token_logps - per_token_logps) - (ref_per_token_logps - per_token_logps) - 1
-            )
+            # expm1(x) - x equals exp(x) - x - 1, but avoids the cancellation that rounds small KL values to 0 in float32
+            ref_log_ratio = ref_per_token_logps - per_token_logps
+            per_token_kl = torch.expm1(ref_log_ratio) - ref_log_ratio
             seq_kl = (per_token_kl * mask).sum(-1) / mask.sum(-1).clamp(min=1.0)  # (B,)
             per_sequence_loss = per_sequence_loss + self.beta * seq_kl
 
